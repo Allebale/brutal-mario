@@ -1,5 +1,16 @@
 Mod API: 1.8
 
+## Brutal Mario 1.1.0
+
+- **Holes torn in enemies:** the Rifle, Shotgun and Submachine gun tear ragged holes in them, and what is left rolls away as a body and then bursts.
+- **Bodies fall all the way to the ground.** One killed in the middle of a hop used to hang in the air.
+- **Faster in big fights:** far less work for blood and gibs, with two new settings (skip hidden stains, and blood at 60 steps a second at 120 fps).
+- **Mario walking speed and jumping range:** two new settings, 90 to 130 percent.
+- The Bazooka's mist is the colour of its enemy's blood, or red (a new setting).
+- Blood for FLUDD Weapons 1.5.0's Shotgun and Chainsaw, and for Mario's punches and kicks.
+
+The torn holes, bodies, extra enemies and ghosts need Allebale's game (his launcher's). On other games the rest works.
+
 ## Brutal Mario 1.0.0
 
 - Enemies bleed when hit, and burst into gibs and blood when defeated. Blood stains the ground and walls, gibs bounce and roll, leaving trails and pools of blood.
@@ -13,7 +24,6 @@ Mod API: 1.8
 - With FLUDD Weapons: the Rifle and Bazooka defeat in one hit, gun and rocket sounds, enemies thrown against walls burst.
 - Blood gets on Mario (water washes it off) and on the walls, and enemies get bloodier with each hit.
 - Settings: how much blood, how long it stays, bleeding from water, Mario's gore.
-- Blood for FLUDD Weapons' Chainsaw (enemies cut in half, their halves bleeding) and for Mario's punches and kicks.
 - FLUDD Weapons fire bullets and rockets, not water (needs FLUDD Weapons with this option's support).
 - Extreme difficulty: Mario's health held at 1, 2 or 3 (the low health beep only at 1).
 - Faster enemies (their jumps too), and up to 10 more enemies round each one.
@@ -22,7 +32,6 @@ Mod API: 1.8
 - Enemies can respawn, and more spawn points can spread enemies evenly over a stage.
 - More enemies works for those coming out of goo and Sprouts too.
 - Realistic fall damage.
-- Mario walking speed and jumping range settings (90 to 130 percent).
 - Mario can have a psychotic face: staring bloodshot eyes and a wide grin (needs a game with api->parts, such as Allebale's builds).
 
 Unzip into the game's `mods` folder. Works with Super Mario Sunshine and Super Mario Eclipse.

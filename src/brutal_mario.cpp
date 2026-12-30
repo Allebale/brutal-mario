@@ -85,8 +85,12 @@ inline V randDir()
 struct Drop { // a drop of blood in the air
 	V p, vel;
 	float size, life;
-	float floor; // the ground below it, looked up now and then
-	int look;    // ticks till the ground is looked up again
+	V from;      // its way is known clear up to here; looked along from here next
+	float clear; // seconds of its fall known clear ahead (what it meets is looked for a stretch at a time)
+	float lands; // seconds till it meets the ground or a wall (-1 not known to yet), then where:
+	V landAt, landN;
+	bool sinks;  // into water, or nowhere: no stain
+	int wait;    // ticks till its first look (a burst's drops look on different ticks)
 	uint8_t cr, cg, cb; // its colour (the enemy's blood)
 	bool offMario;      // dripping off him (does not land on him again)
 };
@@ -126,6 +130,8 @@ struct Gib {
 	float slid, streak; // how far it has slid down the wall, and since its last streak
 	uint8_t cr, cg, cb; // the blood it leaves
 	float ground; // the ground under it, goop left out (it lies on goop's top over that)
+	int group, groupMade; // lying still: drawn in this group of them (-1 none; its making: a slot is used again)
+	double stillSince;
 	bool placed;  // resting: its place below worked out once (not each frame)
 	float place[3][4];
 };
@@ -361,6 +367,8 @@ struct BrutalMario : sms::Mod {
 		bool topless;
 		bool gnawed; // only the Submachine gun's little holes so far (topless too)
 		V mid;
+		std::vector<V> hull; // its outermost places, from its middle (what it lies on, turned any way)
+		float low;           // its lowest place now, over its own (its pose may be held in the middle of a hop)
 		std::vector<bite::P3> skin; // places on it as it stood, from its place (none: a game without mesh_points)
 		bite::Bite hole;
 		double neck;
@@ -928,9 +936,46 @@ struct BrutalMario : sms::Mod {
 
 	// ---------------------------------------------------------- making blood
 
+	// a new splat that would lie wholly on a stain as fresh, of its colour (blood on blood): nothing more to see. That
+	// stain then stays as long as the new one would have
+	int hiddenStains = 0;
+	bool hidden(V p, V n, float size, int tex)
+	{
+		if (tex == kFoot || stains.size() < 2 || !config().get_int(handle(), "skip_hidden", 1))
+			return false;
+		const V way = norm(n);
+		for (size_t i = stains.size(); i-- > 0;) { // (the newest last)
+			Stain& s       = stains[i];
+			const float dx = p.x - s.p.x, dz = p.z - s.p.z, half = s.size * 0.33f;
+			if (dx > half || dx < -half || dz > half || dz < -half)
+				continue;
+			if (s.age > 5.0f)
+				break; // (dried a little: darker, a fresh one shows on it)
+			if (s.tex == kFoot || s.size <= size || s.alpha < 0.8f || dot(s.n, way) < 0.97f)
+				continue;
+			if (abs(s.cr - bloodNow[0]) > 14 || abs(s.cg - bloodNow[1]) > 14 || abs(s.cb - bloodNow[2]) > 14)
+				continue;
+			const V d       = sub(p, s.p);
+			const float off = dot(d, s.n);
+			if (fabsf(off) > 6.0f)
+				continue;
+			const float grown = s.grow > 0 ? fminf(1.0f, sqrtf(s.age / s.grow)) : 1.0f;
+			const float solid = s.size * 0.5f * (0.35f + 0.65f * grown) * (s.tex == kSplats ? 0.64f : 0.3f); // (no ragged edge)
+			const float room  = solid - size * 0.5f * (tex == kSplats ? 0.94f : 1.0f);
+			if (room <= 0 || dot(d, d) - off * off > room * room)
+				continue;
+			if (s.life < 1e8f)
+				s.life = fmaxf(s.life, s.age + stainLife());
+			hiddenStains++;
+			return true;
+		}
+		return false;
+	}
 	void stain(V p, V n, float size, int tex, float grow)
 	{
 		if (noGore)
+			return;
+		if (hidden(p, n, size, tex))
 			return;
 		while (!stains.empty() && stains.size() >= maxStains()) { // the oldest small splat goes (pools stay longer)
 			size_t old = 0;
@@ -1024,9 +1069,9 @@ struct BrutalMario : sms::Mod {
 		if (drops.size() >= maxDrops()) // the oldest go: new blood always shows
 			drops.erase(drops.begin(), drops.begin() + std::min(drops.size(), drops.size() - maxDrops() + maxDrops() / 10 + 1));
 		Drop d;
-		d.p = p, d.vel = vel, d.size = size, d.life = 4.0f, d.look = 0;
+		d.p = p, d.vel = vel, d.size = size, d.life = 4.0f;
 		d.cr = bloodNow[0], d.cg = bloodNow[1], d.cb = bloodNow[2];
-		d.floor = -1e9f, d.offMario = false;
+		d.from = p, d.clear = 0, d.lands = -1, d.sinks = false, d.wait = (int)(drops.size() % 3), d.offMario = false;
 		drops.push_back(d);
 	}
 
@@ -1048,7 +1093,7 @@ struct BrutalMario : sms::Mod {
 		Gib g;
 		g.p = p, g.vel = vel, g.axis = randDir(), g.angle = frange(0, 2 * kPi), g.spin = frange(-14, 14);
 		g.size = size, g.life = stainLife() < 1e8f ? fmaxf(20.0f, stainLife()) : 1e9f, g.trail = 0;
-		g.shape = shape, g.resting = false, g.pooled = false, g.floor = -1e9f; g.ground = -1e9f; g.placed = false;
+		g.shape = shape, g.resting = false, g.pooled = false, g.floor = -1e9f; g.ground = -1e9f; g.placed = false, g.group = -1, g.groupMade = 0, g.stillSince = 0;
 		g.palette = palettePick && !palettePick->empty() && shape != SHAPE_EYE && shape != SHAPE_BLUE && shape != SHAPE_RED
 		                ? (*palettePick)[(size_t)(frand() * palettePick->size()) % palettePick->size()]
 		                : gibPalette;
@@ -1901,10 +1946,11 @@ struct BrutalMario : sms::Mod {
 		}
 	}
 
-	// a rocket's red mist: soft clouds that spread and fade
+	// a rocket's mist, its enemy's blood's colour: soft clouds that spread and fade
 	struct Mist {
 		V p, vel;
 		float size, grow, life, full;
+		uint8_t cr, cg, cb;
 	};
 	std::vector<Mist> mists;
 	void mistCloud(V at, float reach, int count)
@@ -1917,6 +1963,10 @@ struct BrutalMario : sms::Mod {
 			m.vel = mul(randDir(), frange(0.3f, 1.0f) * reach * 1.4f);
 			m.vel.y = fabsf(m.vel.y) * 0.4f;
 			m.size = frange(0.25f, 0.45f) * reach, m.grow = reach * frange(0.5f, 0.9f), m.full = m.life = frange(0.9f, 1.6f);
+			if (config().get_int(handle(), "mist_color", 0) == 1) // red for all (as it was)
+				m.cr = 120, m.cg = 8, m.cb = 10;
+			else
+				m.cr = bloodNow[0], m.cg = bloodNow[1], m.cb = bloodNow[2];
 			mists.push_back(m);
 		}
 	}
@@ -1953,6 +2003,7 @@ struct BrutalMario : sms::Mod {
 		uint32_t key;
 		V colour;
 		SmsMesh mesh[64];
+		std::vector<SmsCorner> corners[SHAPE_COUNT]; // (as the models have them, for the groups)
 		bool made;
 	};
 	std::vector<Palette> palettes;
@@ -2230,6 +2281,7 @@ struct BrutalMario : sms::Mod {
 				}
 			}
 			p.mesh[sh] = c.empty() ? 0 : api().models->create(handle(), &c[0], (int)c.size());
+			p.corners[sh] = c;
 			if (!p.mesh[sh]) {
 				info("gib colours: the game had no room for more models (red gibs)");
 				return false;
@@ -2297,7 +2349,7 @@ struct BrutalMario : sms::Mod {
 		spurt(mid, v(0, 1, 0), 1.0f, (int)(70 * k * fminf(2.0f, scale) * sprayShare) + 4, 1900 * sqrtf(scale), 11 * sqrtf(scale));
 		spurt(mid, v(0, 1, 0), 0.35f, (int)(30 * k * sprayShare) + 2, 2500, 10); // a fountain
 		int n = (int)((5 + 4 * k) * fminf(2.5f, scale));
-		if (style == GORE_ROCKET) { // a rocket: twice the pieces, most of them small, and a red mist
+		if (style == GORE_ROCKET) { // a rocket: twice the pieces, most of them small, and a mist
 			n *= 2;
 			spurt(mid, v(0, 1, 0), 1.0f, (int)(60 * k * sprayShare) + 6, 2600 * sqrtf(scale), 5 * sqrtf(scale)); // fine spray
 			mistCloud(mid, radius * 2.2f + 120, (int)(10 + 6 * k));
@@ -2369,6 +2421,91 @@ struct BrutalMario : sms::Mod {
 		stain(at, n, d.size * frange(3.0f, 6.0f), (int)(frand() * kSplats), 0.12f);
 	}
 
+	// where a drop will be `t` seconds on (as moveDrops moves it, a tick of `dt` at a time)
+	static V dropAt(const Drop& d, float t, float dt) { return v(d.p.x + d.vel.x * t, d.p.y + d.vel.y * t - kGravity * t * (t + dt) * 0.5f, d.p.z + d.vel.z * t); }
+	// What a drop meets in the next stretch of its fall, looked for once (its way is known: nothing turns it): the
+	// ground under the stretch's end, and one look along it for a wall. It then only moves till it lands there
+	void lookAhead(Drop& d, float dt)
+	{
+		const float stretch = frange(0.26f, 0.34f); // (each its own: not all looking on the same tick)
+		float end  = stretch;
+		bool lands = false, water = false;
+		V q        = dropAt(d, end, dt);
+		const float over = fmaxf(d.from.y, d.p.y);
+		if (d.vel.y - kGravity * end < 0) { // coming down by then: the ground there
+			float fl;
+			for (int k = 0; k < 4; k++) {
+				bool wet = false;
+				if (!groundAt(v(q.x, fmaxf(q.y, over), q.z), fl, &wet))
+					break;
+				if (q.y > fl + 0.5f && !lands)
+					break; // still in the air there
+				if (lands && fabsf(q.y - fl) < 2.0f) {
+					water = wet, q.y = fl;
+					break;
+				}
+				if (lands && q.y > fl + 40) { // off an edge there: on from here
+					lands = false;
+					break;
+				}
+				// when it comes down to that height (after its top)
+				const float b = d.vel.y - kGravity * dt * 0.5f, under = b * b + 2 * kGravity * (d.p.y - fl);
+				float t       = under > 0 ? (b + sqrtf(under)) / kGravity : 0.0f;
+				t             = t < 0 ? 0 : t > stretch ? stretch : t;
+				lands = true, water = wet, end = t, q = dropAt(d, t, dt);
+				if (k == 3)
+					q.y = fl;
+			}
+		}
+		d.clear = end;
+		V at = q, n = v(0, 1, 0);
+		if (game().ray) { // a wall in the way? (to just over the ground: the ground itself is known)
+			V to = lands ? add(q, v(0, 4, 0)) : q;
+			bool met = false;
+			for (int k = 0; k < 3; k++) { // (the game answers with any it meets, not the nearest: looked again up to it)
+				SmsVec3 a = to3(d.from), b = to3(to), hit;
+				if (len(sub(to, d.from)) < 2 || !game().ray(&a, &b, &hit))
+					break;
+				met = true, at = of(hit), to = add(at, mul(norm(sub(d.from, at)), 2.0f));
+			}
+			if (met) {
+				SmsVec3 h = to3(at), wn;
+				float fl;
+				const V back = norm(sub(d.from, at));
+				if (game().wall_at && game().wall_at(&h, 40.0f, &wn))
+					n = norm(v(wn.x, 0, wn.z));
+				else if (groundAt(at, fl) && fabsf(fl - at.y) < 12)
+					at.y = fl; // a bump of the ground on the way
+				else
+					n = back; // a roof
+				const V flat = v(d.vel.x, 0, d.vel.z), gone = v(at.x - d.p.x, 0, at.z - d.p.z);
+				const float fast = dot(flat, flat);
+				float t          = fast > 400 ? dot(gone, flat) / fast : end * 0.5f;
+				t                = t < 0 ? 0 : t > end ? end : t;
+				if (n.y < 0.1f && n.y > -0.1f && fast > 400) // (on its curve, not on the straight line looked along)
+					at.y = dropAt(d, t, dt).y;
+				lands = true, water = false, end = t;
+			}
+		}
+		d.from = dropAt(d, end, dt);
+		if (lands)
+			d.lands = end, d.landAt = at, d.landN = n, d.sinks = water;
+	}
+	// "blood_60": in a game at 120 a second, blood and gibs are moved every other tick, twice as far; between, they are
+	// drawn where they will be by then (`bloodLate` seconds after their last move)
+	unsigned bloodStep = 0;
+	float bloodLate = 0;
+	void bloodTick(float dt)
+	{
+		bloodLate += dt;
+		if (dt < 1.0f / 90 && config().get_int(handle(), "blood_60", 1) && bloodLate < dt * 1.5f)
+			return;
+		const float step = bloodLate;
+		bloodLate = 0, bloodStep++;
+		moveDrops(step);
+		moveGibs(step);
+		ageStains(step);
+	}
 	void moveDrops(float dt)
 	{
 		const float reach = drawDistance();
@@ -2378,33 +2515,15 @@ struct BrutalMario : sms::Mod {
 			Drop& d = drops[i];
 			bloodNow[0] = d.cr, bloodNow[1] = d.cg, bloodNow[2] = d.cb; // (its stain its colour)
 			d.life -= dt;
-			const V was = d.p;
-			d.vel.y -= kGravity * dt;
-			d.p = add(d.p, mul(d.vel, dt));
 			bool gone = d.life <= 0;
 			if (!gone && cull && dot(sub(d.p, viewEye), sub(d.p, viewEye)) > reach * reach)
 				gone = true; // out of the draw distance: nothing seen of it, nor of its stain
-			if (!gone && --d.look <= 0) { // the ground under it, now and then (each drop on its own tick)
-				d.look = 6;
-				bool water = false;
-				if (!groundAt(was, d.floor, &water))
-					d.floor = -1e9f;
-				else if (water && d.p.y <= d.floor + 2)
-					gone = true; // into water: no stain
-			}
-			if (!gone && game().ray && ((tick + i) % 4 == 0)) { // a wall in the way (every fourth tick, looking that far on)
-				SmsVec3 a = to3(was), b = to3(add(d.p, mul(d.vel, dt * 4))), hit;
-				if (game().ray(&a, &b, &hit)) {
-					V n = norm(sub(was, of(hit)));
-					SmsVec3 wn;
-					if (game().wall_at && game().wall_at(&hit, 40.0f, &wn))
-						n = norm(v(wn.x, 0, wn.z));
-					if (n.y < 0.6f) { // a wall (or a roof): splat there
-						landDrop(d, of(hit), n);
-						gone = true;
-					}
-				}
-			}
+			if (!gone && d.lands < 0 && d.clear < dt && --d.wait < 0)
+				lookAhead(d, dt);
+			const V was = d.p;
+			d.vel.y -= kGravity * dt;
+			d.p = add(d.p, mul(d.vel, dt));
+			d.clear -= dt;
 			if (!gone && !d.offMario && marioHere && d.vel.y < 600 && fabsf(d.p.x - marioAt.x) < 45 && fabsf(d.p.z - marioAt.z) < 45 &&
 			    d.p.y > marioAt.y && d.p.y < marioAt.y + 165) { // on Mario
 				if (frand() < 0.35f)
@@ -2414,10 +2533,13 @@ struct BrutalMario : sms::Mod {
 				}
 				gone = true;
 			}
-			if (!gone && d.p.y <= d.floor) {
-				const V at = v(d.p.x, d.floor, d.p.z);
-				landDrop(d, at, frand() < 0.1f ? groundNormal(at, 20) : v(0, 1, 0));
-				gone = true;
+			if (!gone && d.lands >= 0) {
+				d.lands -= dt;
+				if (d.lands <= 0) {
+					if (!d.sinks)
+						landDrop(d, d.landAt, d.landN.y > 0.6f && frand() < 0.1f ? groundNormal(d.landAt, 20) : d.landN);
+					gone = true;
+				}
 			}
 			if (gone) {
 				drops[i] = drops.back(), drops.pop_back();
@@ -2460,7 +2582,7 @@ struct BrutalMario : sms::Mod {
 					float fl;
 					if (groundAt(g.p, fl) && g.p.y < fl + g.size * 0.6f) // down to the floor
 						g.stuck = false, g.vel = V();
-					else if ((tick + i) % 6 == 0 && game().ray) { // still on its wall?
+					else if ((bloodStep + i) % 6 == 0 && game().ray) { // still on its wall?
 						SmsVec3 a = to3(add(g.p, mul(g.stuckN, 25))), b = to3(sub(g.p, mul(g.stuckN, 40))), hit;
 						if (!game().ray(&a, &b, &hit))
 							g.stuck = false, g.vel = mul(g.stuckN, 30);
@@ -2476,7 +2598,7 @@ struct BrutalMario : sms::Mod {
 			g.p = add(g.p, mul(g.vel, dt));
 			g.angle += g.spin * dt;
 			// a wall: off it, a splat on it (every other tick, looking that far on)
-			if (game().ray && (tick + i) % 2 == 0) {
+			if (game().ray && (bloodStep + i) % 2 == 0) {
 				SmsVec3 a = to3(was), b = to3(add(add(g.p, mul(g.vel, dt)), mul(norm(g.vel), g.size))), hit;
 				if (game().ray(&a, &b, &hit)) {
 					V n = v(0, 0, 0);
@@ -2667,6 +2789,7 @@ struct BrutalMario : sms::Mod {
 	// shades; each gib one of them, placed, turned, stretched and sunk by its matrix
 	static const int kShades = 4;
 	SmsMesh gibMesh[64][kShades];
+	std::vector<SmsCorner> gibShapeCorners[SHAPE_COUNT][kShades];
 	bool gibMeshesMade = false, gibMeshesTried = false;
 	V viewEye = V(), viewFwd = V();
 	bool viewKnown = false;
@@ -2700,74 +2823,219 @@ struct BrutalMario : sms::Mod {
 					}
 				}
 				gibMesh[sh][k] = c.empty() ? 0 : api().models->create(handle(), &c[0], (int)c.size());
+				gibShapeCorners[sh][k] = c;
 				if (!gibMesh[sh][k])
 					return; // (none then: drawn as triangles each frame, as before)
 			}
 		gibMeshesMade = true;
 	}
-	// a gib's model at its worked-out place (its colour's, else its shade's)
-	void drawGib(const Gib& g)
+	// a gib's model (its colour's, else its shade's), and its corners
+	SmsMesh gibModel(const Gib& g, const std::vector<SmsCorner>** corners = nullptr)
 	{
 		int shade = (int)((g.tint - 0.78f) / 0.34f * kShades);
 		shade = shade < 0 ? 0 : shade >= kShades ? kShades - 1 : shade;
+		if (corners)
+			*corners = &gibShapeCorners[g.shape][shade];
 		SmsMesh mesh = gibMesh[g.shape][shade];
 		if (g.palette >= 0 && g.palette < (int)palettes.size()) {
 			Palette& pp = palettes[g.palette];
 			if (!pp.made && !makePalette(pp))
 				pp.mesh[0] = 0;
-			if (pp.mesh[g.shape])
+			if (pp.mesh[g.shape]) {
 				mesh = pp.mesh[g.shape];
+				if (corners)
+					*corners = &pp.corners[g.shape];
+			}
 		}
-		api().models->draw(mesh, SMS_FRAME_WORLD, 0, g.place);
+		return mesh;
+	}
+
+	// Gibs lying still near one another are drawn as one model (a group), made once of theirs where they lie: one
+	// draw, not one each. One of them moving, washed, sinking or gone, the rest are drawn alone again till regrouped
+	struct GibGroup {
+		SmsMesh mesh; // 0 a free slot
+		int made, members, seen;
+		V mid;
+		float r;
+		bool tiny;
+	};
+	static const int kGroups = 96;
+	GibGroup groups[kGroups] = {};
+	int groupsMade = 0;
+	void dropGroup(GibGroup& gr)
+	{
+		if (gr.mesh && api().models->destroy)
+			api().models->destroy(handle(), gr.mesh);
+		gr.mesh = 0;
+	}
+	void dropGroups()
+	{
+		for (int i = 0; i < kGroups; i++)
+			dropGroup(groups[i]);
+	}
+	static bool lying(const Gib& g) { return g.resting && !g.stuck && g.life > 3.0f && g.placed; }
+	// a bit so small that it is only a few pixels past 30 metres
+	static bool tinyGib(const Gib& g) { return g.size * (g.shape == SHAPE_BIT ? 0.55f : 1.0f) <= 6.0f; }
+	std::vector<int> grouping;
+	size_t groupFrom = 0, groupNext = 0;
+	void groupGibs()
+	{
+		for (int i = 0; i < kGroups; i++)
+			groups[i].seen = 0;
+		for (size_t i = 0; i < gibs.size(); i++) {
+			Gib& g = gibs[i];
+			if (g.group < 0)
+				continue;
+			GibGroup& gr = groups[g.group];
+			if (!gr.mesh || gr.made != g.groupMade || !lying(g))
+				g.group = -1;
+			else
+				gr.seen++;
+		}
+		for (int i = 0; i < kGroups; i++)
+			if (groups[i].mesh && groups[i].seen != groups[i].members)
+				dropGroup(groups[i]); // (its others find it gone below)
+		if (!api().models->destroy)
+			return;
+		// one new group a tick at most: the first lying alone a moment, and those alone round it
+		const double now = core().time();
+		int free = -1;
+		for (int i = 0; i < kGroups && free < 0; i++)
+			if (!groups[i].mesh)
+				free = i;
+		if (free < 0 || gibs.empty() || tick % 2)
+			return;
+		groupFrom = groupNext;
+		int tried = 0;
+		for (size_t from = 0; from < gibs.size() && tried < 4; from++) {
+			const size_t i = (groupFrom + from) % gibs.size(); // (each time from where it left off)
+			const Gib& a   = gibs[i];
+			if ((a.group >= 0 && groups[a.group].mesh && groups[a.group].made == a.groupMade) || !lying(a) || now - a.stillSince < 0.5)
+				continue;
+			tried++, groupNext = i + 1;
+			const bool tiny = tinyGib(a);
+			grouping.clear();
+			size_t corners = 0;
+			for (size_t j = 0; j < gibs.size() && grouping.size() < 48 && corners < 40000; j++) {
+				const Gib& b = gibs[j];
+				const GibGroup* bg = b.group >= 0 && groups[b.group].made == b.groupMade && groups[b.group].mesh ? &groups[b.group] : nullptr;
+				if ((bg && bg->members > 11) || !lying(b) || now - b.stillSince < 0.5 || tinyGib(b) != tiny) // (small groups grow into one)
+					continue;
+				const V d = sub(b.p, a.p);
+				if (dot(d, d) > 1000.0f * 1000.0f)
+					continue;
+				const std::vector<SmsCorner>* c;
+				gibModel(b, &c);
+				corners += c->size();
+				grouping.push_back((int)j);
+			}
+			if (grouping.size() < 2)
+				continue;
+			gibCorners.clear(), gibCorners.reserve(corners);
+			V mid = V();
+			for (size_t j = 0; j < grouping.size(); j++)
+				mid = add(mid, mul(gibs[grouping[j]].p, 1.0f / grouping.size()));
+			float r = 0;
+			for (size_t j = 0; j < grouping.size(); j++) {
+				const Gib& b = gibs[grouping[j]];
+				r = fmaxf(r, len(sub(b.p, mid)) + b.size * 3.5f);
+				const std::vector<SmsCorner>* c;
+				gibModel(b, &c);
+				const float(*m)[4] = b.place;
+				for (size_t q = 0; q < c->size(); q++) {
+					SmsCorner k   = (*c)[q];
+					const float x = k.x, y = k.y, z = k.z;
+					k.x = m[0][0] * x + m[0][1] * y + m[0][2] * z + (m[0][3] - mid.x);
+					k.y = m[1][0] * x + m[1][1] * y + m[1][2] * z + (m[1][3] - mid.y);
+					k.z = m[2][0] * x + m[2][1] * y + m[2][2] * z + (m[2][3] - mid.z);
+					gibCorners.push_back(k);
+				}
+			}
+			GibGroup& gr = groups[free];
+			gr.mesh      = gibCorners.empty() ? 0 : api().models->create(handle(), &gibCorners[0], (int)gibCorners.size());
+			if (!gr.mesh)
+				return;
+			gr.made = ++groupsMade, gr.members = (int)grouping.size(), gr.mid = mid, gr.r = r, gr.tiny = tiny;
+			for (size_t j = 0; j < grouping.size(); j++) {
+				Gib& b = gibs[grouping[j]];
+				if (b.group >= 0 && groups[b.group].made == b.groupMade)
+					dropGroup(groups[b.group]); // (the small one it was in)
+				b.group = free, b.groupMade = gr.made;
+			}
+			return;
+		}
+	}
+	// how far tiny bits are drawn: 30 metres, further through a scope (they are bigger in it)
+	float tinyReach()
+	{
+		float reach = 3000.0f;
+		SmsCamera c = SmsCamera();
+		c.size      = sizeof c;
+		if (SMS_API_HAS(&api(), camera) && api().camera->get && api().camera->get(&c) && c.valid && c.fovy > 1 && c.fovy < 50)
+			reach *= tanf(25.0f * kPi / 180) / tanf(c.fovy * 0.5f * kPi / 180);
+		return reach;
 	}
 	void drawGibModels()
 	{
 		if (!gibMeshesTried && drawable())
 			makeGibMeshes();
-		if (!gibMeshesMade || gibs.empty() || !viewKnown)
+		if (!gibMeshesMade)
 			return;
-		const float kFar = drawDistance();
+		groupGibs();
+		if (gibs.empty() || !viewKnown)
+			return;
+		const float kFar = drawDistance(), small = fminf(kFar, tinyReach());
+		const bool oneView = core().time() - secondViewAt > 1.0;
+		for (int i = 0; i < kGroups; i++) {
+			const GibGroup& gr = groups[i];
+			if (!gr.mesh)
+				continue;
+			const V d = sub(gr.mid, viewEye);
+			if (len(d) - gr.r > (gr.tiny ? small : kFar) || (oneView && dot(d, viewFwd) < -gr.r))
+				continue;
+			const float place[3][4] = {{1, 0, 0, gr.mid.x}, {0, 1, 0, gr.mid.y}, {0, 0, 1, gr.mid.z}};
+			api().models->draw(gr.mesh, SMS_FRAME_WORLD, 0, place);
+		}
 		for (size_t i = 0; i < gibs.size(); i++) {
 			Gib& g = gibs[i];
-			const V d = sub(g.p, viewEye);
-			if (dot(d, d) > kFar * kFar || (dot(d, viewFwd) < -g.size * 2 && core().time() - secondViewAt > 1.0))
-				continue;
+			if (g.group >= 0 && groups[g.group].mesh && groups[g.group].made == g.groupMade)
+				continue; // (drawn with its group)
 			const bool still = g.resting && !g.stuck && g.life > 3.0f;
 			if (!still)
 				g.placed = false;
+			const V d       = sub(g.p, viewEye);
+			const float past = tinyGib(g) ? small : kFar;
+			const bool seen = dot(d, d) <= past * past && !(oneView && dot(d, viewFwd) < -g.size * 2);
+			if (!seen && (!still || g.placed))
+				continue;
 			if (still && g.placed) { // at rest: where it was worked out
-				drawGib(g);
+				api().models->draw(gibModel(g), SMS_FRAME_WORLD, 0, g.place);
 				continue;
 			}
-			const float c = cosf(g.angle), sn = sinf(g.angle), t = 1 - c;
+			V p         = g.p;
+			float angle = g.angle;
+			if (bloodLate > 0 && !g.resting && !g.stuck) { // (on its way, since its last move)
+				p = add(p, mul(g.vel, bloodLate)), angle += g.spin * bloodLate;
+				p.y = fmaxf(p.y, g.floor + g.size * 0.6f);
+			}
+			const float c = cosf(angle), sn = sinf(angle), t = 1 - c;
 			const V a = g.axis;
 			const float m[3][3] = {{t * a.x * a.x + c, t * a.x * a.y - sn * a.z, t * a.x * a.z + sn * a.y},
 			                       {t * a.x * a.y + sn * a.z, t * a.y * a.y + c, t * a.y * a.z - sn * a.x},
 			                       {t * a.x * a.z - sn * a.y, t * a.y * a.z + sn * a.x, t * a.z * a.z + c}};
-			const float fade = fminf(1.0f, g.life / 3.0f);
+			const float fade  = fminf(1.0f, g.life / 3.0f);
 			const float st[3] = {g.stretch.x * g.size, g.stretch.y * g.size, g.stretch.z * g.size};
 			float place[3][4];
 			for (int r = 0; r < 3; r++)
 				for (int k = 0; k < 3; k++)
 					place[r][k] = m[r][k] * st[k];
-			place[0][3] = g.p.x, place[1][3] = g.p.y - g.size * 1.2f * (1 - fade), place[2][3] = g.p.z;
+			place[0][3] = p.x, place[1][3] = p.y - g.size * 1.2f * (1 - fade), place[2][3] = p.z;
 			if (still) {
 				memcpy(g.place, place, sizeof place);
-				g.placed = true;
-				drawGib(g);
-				continue;
+				g.placed = true, g.stillSince = core().time();
 			}
-			int shade = (int)((g.tint - 0.78f) / 0.34f * kShades);
-			shade = shade < 0 ? 0 : shade >= kShades ? kShades - 1 : shade;
-			SmsMesh mesh = gibMesh[g.shape][shade];
-			if (g.palette >= 0 && g.palette < (int)palettes.size()) { // its enemy's colour
-				Palette& pp = palettes[g.palette];
-				if (!pp.made && !makePalette(pp))
-					pp.mesh[0] = 0;
-				if (pp.mesh[g.shape])
-					mesh = pp.mesh[g.shape];
-			}
-			api().models->draw(mesh, SMS_FRAME_WORLD, 0, place);
+			if (seen)
+				api().models->draw(gibModel(g), SMS_FRAME_WORLD, 0, place);
 		}
 	}
 
@@ -2862,7 +3130,7 @@ struct BrutalMario : sms::Mod {
 			if (!dropCorners.empty())
 				api().models->draw_textured(&dropCorners[0], (int)dropCorners.size(), glowTex, SMS_BLEND_ADD);
 		}
-		// a rocket's red mist: soft clouds, spreading, fading
+		// a rocket's mist: soft clouds, spreading, fading
 		if (!mists.empty() && glowTex) {
 			dropCorners.clear();
 			for (size_t i = 0; i < mists.size(); i++) {
@@ -2870,7 +3138,7 @@ struct BrutalMario : sms::Mod {
 				if (unseen(m.p, m.size))
 					continue;
 				const float t = m.life / m.full; // 1 new, 0 gone
-				quad(dropCorners, m.p, mul(right, m.size), mul(up, m.size), 120, 8, 10, (uint8_t)(150 * t * fminf(1.0f, (1 - t) * 8 + 0.3f)));
+				quad(dropCorners, m.p, mul(right, m.size), mul(up, m.size), m.cr, m.cg, m.cb, (uint8_t)(150 * t * fminf(1.0f, (1 - t) * 8 + 0.3f)));
 			}
 			if (!dropCorners.empty())
 				api().models->draw_textured(&dropCorners[0], (int)dropCorners.size(), glowTex, SMS_BLEND_ALPHA);
@@ -2924,8 +3192,9 @@ struct BrutalMario : sms::Mod {
 			const Drop& d = drops[i];
 			if (unseen(d.p, 30))
 				continue;
+			const V at = bloodLate <= 0 ? d.p : d.lands >= 0 && d.lands <= bloodLate ? d.landAt : dropAt(d, bloodLate, 0);
 			const float s = d.size * 0.5f;
-			quad(dropCorners, d.p, mul(right, s), mul(up, s * (1 + fminf(1.5f, fabsf(d.vel.y) / 2000.0f))), d.cr, d.cg, d.cb, 235);
+			quad(dropCorners, at, mul(right, s), mul(up, s * (1 + fminf(1.5f, fabsf(d.vel.y) / 2000.0f))), d.cr, d.cg, d.cb, 235);
 		}
 		if (!dropCorners.empty())
 			api().models->draw_textured(&dropCorners[0], (int)dropCorners.size(), dropTex, SMS_BLEND_ALPHA);
@@ -3723,6 +3992,49 @@ struct BrutalMario : sms::Mod {
 		return v(dot(d, turned(v(1, 0, 0), c.tx, c.yaw, c.tz)), dot(d, turned(v(0, 1, 0), c.tx, c.yaw, c.tz)), dot(d, turned(v(0, 0, 1), c.tx, c.yaw, c.tz)));
 	}
 	V standing(const Corpse& c, V at) const { return add(c.mid, unturned(c, sub(sub(at, c.p), c.mid))); }
+	// its outermost places: the furthest each of many ways (what a bite took left out)
+	void learnHull(Corpse& c)
+	{
+		std::vector<V> left;
+		left.reserve(c.skin.size());
+		for (size_t i = 0; i < c.skin.size(); i++) {
+			const V q = v(c.skin[i].x, c.skin[i].y, c.skin[i].z);
+			bool gone = false;
+			for (int b = 0; b < 4 && c.topless && !gone; b++)
+				gone = c.hole.radius[b] > 0 && len(sub(q, v(c.hole.at[b].x, c.hole.at[b].y, c.hole.at[b].z))) < c.hole.radius[b];
+			if (!gone)
+				left.push_back(sub(q, c.mid));
+		}
+		if (left.empty())
+			return;
+		c.hull.clear();
+		const int ways = 90; // (evenly over a ball: a spiral)
+		for (int k = 0; k < ways; k++) {
+			const float y = 1 - 2 * (k + 0.5f) / ways, w = sqrtf(1 - y * y), a = k * 2.399963f;
+			const V way   = v(cosf(a) * w, y, sinf(a) * w);
+			size_t best   = 0;
+			float most    = -1e9f;
+			for (size_t i = 0; i < left.size(); i++) {
+				const float d = dot(left[i], way);
+				if (d > most)
+					most = d, best = i;
+			}
+			c.hull.push_back(left[best]);
+		}
+	}
+	// how high its lowest place is over its own place, as it is turned now (0 when its shape is not known)
+	static float lowOf(const Corpse& c)
+	{
+		if (c.hull.empty())
+			return 0;
+		const V x = turned(v(1, 0, 0), c.tx, c.yaw, c.tz), y = turned(v(0, 1, 0), c.tx, c.yaw, c.tz), z = turned(v(0, 0, 1), c.tx, c.yaw, c.tz);
+		float low = 1e9f;
+		for (size_t i = 0; i < c.hull.size(); i++)
+			low = fminf(low, x.y * c.hull[i].x + y.y * c.hull[i].y + z.y * c.hull[i].z);
+		return c.mid.y + low;
+	}
+	// under its middle, at its lowest: where it lies
+	static V footOf(const Corpse& c) { return c.hull.empty() ? c.p : v(c.p.x + c.mid.x, c.p.y + c.low, c.p.z + c.mid.z); }
 	// a new corpse's skin and middle, before it turns
 	void learnSkin(Corpse& c)
 	{
@@ -3745,6 +4057,8 @@ struct BrutalMario : sms::Mod {
 		c.skin.resize(places > 0 ? places : 0);
 		for (int i = 0; i < places; i++)
 			c.skin[i] = {at3[i].x - c.p.x, at3[i].y - c.p.y, at3[i].z - c.p.z};
+		learnHull(c);
+		c.low = lowOf(c);
 	}
 	uint32_t bloodInside() const { return ((uint32_t)bloodNow[0] << 24) | ((uint32_t)bloodNow[1] << 16) | ((uint32_t)bloodNow[2] << 8) | 255u; }
 	// the bullet holes in a corpse's bite gone with it
@@ -3833,6 +4147,7 @@ struct BrutalMario : sms::Mod {
 					c->hole.at[k] = before.at[i], c->hole.radius[k] = before.radius[i];
 			}
 		c->topless = true, c->gnawed = false, c->neck = core().time() + 2.5;
+		learnHull(*c), c->resting = false; // (it lies on what is left of it)
 		showTopless(*c);
 		V at, out;
 		neckOf(*c, at, out);
@@ -3939,7 +4254,7 @@ struct BrutalMario : sms::Mod {
 	{
 		Corpse dead = corpses[i];
 		corpses.erase(corpses.begin() + i);
-		burst(dead.p, dead.r, dead.h, false, dead.o);
+		burst(footOf(dead), dead.r, dead.h, false, dead.o);
 		api().actor->set_model_scale(dead.o, 0.001f);
 		endCorpse(dead, true);
 	}
@@ -3949,8 +4264,13 @@ struct BrutalMario : sms::Mod {
 			struct Bursts {
 				SmsObject enemy;
 				SmsVec3 at;
-			} b = {c.o, to3(c.p)};
+			} b = {c.o, to3(footOf(c))};
 			core().emit(handle(), burstsEvent, &b, sizeof b);
+		}
+		if (!c.hull.empty() && api().actor->set_position) { // its own place on the ground again (its coins come from there)
+			c.p = footOf(c);
+			const SmsVec3 at = to3(c.p);
+			api().actor->set_position(c.o, &at);
 		}
 		c.tx = c.tz = c.yaw = 0; // (unturned below)
 		if (c.topless && defeat) // (out of sight now)
@@ -3978,7 +4298,7 @@ struct BrutalMario : sms::Mod {
 				corpses.erase(corpses.begin() + i);
 				continue;
 			}
-			if (now >= c.bursts) { // its time: it bursts (shot or not)
+			if (now >= c.bursts && (c.grounded || c.resting || now >= c.bursts + 1.5)) { // its time: it bursts (still falling: once it is down)
 				burstCorpse(i);
 				continue;
 			}
@@ -3993,19 +4313,20 @@ struct BrutalMario : sms::Mod {
 				api().actor->set_model_scale(c.o, fmaxf(0.001f, (float)(1.0 + left)));
 				if (frand() < 0.5f) {
 					float fl;
-					if (groundAt(c.p, fl))
-						stain(v(c.p.x, fl, c.p.z), v(0, 1, 0), c.r * frange(1.0f, 2.2f), kSplats, 0.6f);
+					const V foot = footOf(c);
+					if (groundAt(foot, fl))
+						stain(v(foot.x, fl, foot.z), v(0, 1, 0), c.r * frange(1.0f, 2.2f), kSplats, 0.6f);
 				}
 			}
 			if (!c.resting) { // moving: falling, bouncing, sliding, rolling the way it goes
-				const V was = c.p;
+				const V was = c.p, wasFoot = footOf(c);
 				c.vel.y -= kGravity * dt;
 				c.p = add(c.p, mul(c.vel, dt));
 				if (game().ray && (tick + i) % 2 == 0) { // a wall: off it, blood on it (every other tick, looking that far on)
-					SmsVec3 a = to3(add(was, v(0, c.h * 0.5f, 0))), b = to3(add(add(c.p, add(mul(c.vel, dt), v(0, c.h * 0.5f, 0))), mul(norm(v(c.vel.x, 0, c.vel.z)), c.r))), hit;
+					SmsVec3 a = to3(add(wasFoot, v(0, c.h * 0.5f, 0))), b = to3(add(add(footOf(c), add(mul(c.vel, dt), v(0, c.h * 0.5f, 0))), mul(norm(v(c.vel.x, 0, c.vel.z)), c.r))), hit;
 					if (game().ray(&a, &b, &hit)) {
 						SmsVec3 wn;
-						V n = norm(sub(was, of(hit)));
+						V n = norm(sub(wasFoot, of(hit)));
 						if (game().wall_at && game().wall_at(&hit, c.r + 40, &wn))
 							n = norm(v(wn.x, 0, wn.z));
 						if (n.y < 0.6f) {
@@ -4020,22 +4341,26 @@ struct BrutalMario : sms::Mod {
 					}
 				}
 				float fl;
-				c.grounded = false;
-				if (groundAt(c.p, fl) && c.p.y <= fl + 2) {
-					c.p.y = fl;
+				const bool lay = c.grounded;
+				c.grounded     = false;
+				V foot         = footOf(c);
+				// (its lowest place on the ground, not its own; rolling on, it stays down as that changes)
+				if (groundAt(v(foot.x, fmaxf(foot.y, wasFoot.y), foot.z), fl) && foot.y <= fl + (lay && c.vel.y <= 0 ? 20.0f : 2.0f)) {
+					c.p.y      = c.hull.empty() ? fl : fl - c.low;
+					foot.y     = fl;
 					c.grounded = true;
 					if (-c.vel.y > 250) { // a bounce
 						c.vel.y = -c.vel.y * 0.3f;
 						c.vel.x *= 0.75f, c.vel.z *= 0.75f;
 						c.spin *= 0.6f;
-						stain(c.p, groundNormal(c.p, 25), c.r * frange(1.2f, 2.0f), (int)(frand() * kSplats), 0.2f);
+						stain(foot, groundNormal(foot, 25), c.r * frange(1.2f, 2.0f), (int)(frand() * kSplats), 0.2f);
 					} else {
 						c.vel.y = 0;
 						const float slow = fmaxf(0.0f, 1 - dt * 2.0f);
 						c.vel.x *= slow, c.vel.z *= slow;
 						if (sqrtf(c.vel.x * c.vel.x + c.vel.z * c.vel.z) < 20) {
 							c.resting = true;
-							stain(c.p, groundNormal(c.p, 25), c.r * frange(2.0f, 3.0f), kSplats, 1.5f); // a pool under it
+							stain(foot, groundNormal(foot, 25), c.r * frange(2.0f, 3.0f), kSplats, 1.5f); // a pool under it
 						}
 					}
 				}
@@ -4049,14 +4374,18 @@ struct BrutalMario : sms::Mod {
 					c.spin *= fmaxf(0.0f, 1 - dt * 1.5f);
 				} else
 					c.yaw += c.spin * 0.3f * dt;
+				c.low = lowOf(c);
+				if (c.grounded && !c.hull.empty())
+					c.p.y = fl - c.low; // (as it lies turned now)
 				if (frand() < 0.3f && len(c.vel) > 120) { // a trail
 					float g2;
-					if (groundAt(c.p, g2) && c.p.y < g2 + 20)
-						stain(v(c.p.x, g2, c.p.z), v(0, 1, 0), c.r * frange(0.5f, 1.0f), (int)(frand() * kSplats), 0.1f);
+					foot = footOf(c);
+					if (groundAt(foot, g2) && foot.y < g2 + 20)
+						stain(v(foot.x, g2, foot.z), v(0, 1, 0), c.r * frange(0.5f, 1.0f), (int)(frand() * kSplats), 0.1f);
 				}
 			}
 			if (marioHere) { // Mario walking into it pushes it
-				const V d = sub(c.p, marioAt);
+				const V d = sub(footOf(c), marioAt);
 				const float flat = sqrtf(d.x * d.x + d.z * d.z);
 				if (flat < c.r + 45 && fabsf(d.y) < c.h + 60 && flat > 1) {
 					c.vel = add(c.vel, mul(v(d.x / flat, 0, d.z / flat), 900 * dt + 40));
@@ -4347,6 +4676,7 @@ struct BrutalMario : sms::Mod {
 
 	void clear()
 	{
+		dropGroups();
 		drops.clear(), stains.clear(), gibs.clear(), recent.clear(), spots.clear(), bloodied.clear(), watched.clear();
 		coat = 0, coatSaid = 0, marioObj = 0, soaked = 0; // (the game drops its tints with the stage)
 		tellBlood(0);
@@ -4380,10 +4710,14 @@ struct BrutalMario : sms::Mod {
 		optionBool("blood_colors", "Blood in the enemy's own colour (Off red)", true);
 		optionBool("gibs_as_blood", "Gibs the same colour as the enemy's blood", true);
 		optionBool("gore_by_weapon", "Gore by weapon (Rifle and Shotgun blow tops off, Bazooka mist, SMG shreds)", true);
+		static const char* const kMist[] = {"The enemy's blood colour", "Red"};
+		optionChoice("mist_color", "Colour of the blood mist (Bazooka kills)", std::vector<const char*>(kMist, kMist + 2), 0);
 		static const char* const kSmgHoles[] = {"Same as the Rifle", "Small, one a bullet"};
 		optionChoice("smg_holes", "Holes the Submachine gun tears in enemies", std::vector<const char*>(kSmgHoles, kSmgHoles + 2), 0);
 		optionBool("gib_sounds", "Squelches when gibs land and bounce", true);
 		optionBool("share_gore", "Enemies bursting together share the blood and gib limit (all leave some)", true);
+		optionBool("skip_hidden", "Skip blood stains hidden under other stains (faster)", true);
+		optionBool("blood_60", "Blood moves 60 times a second when the game runs at 120 fps (faster)", true);
 		optionChoice("draw_distance", "Blood and gore draw distance", std::vector<const char*>(kDraw, kDraw + 5), 1);
 		optionBool("hell_sky", "Hellish red sky", true);
 		optionBool("ghosts", "Characters shot with FLUDD Weapons die and come back as ghosts", true);
@@ -4550,14 +4884,14 @@ struct BrutalMario : sms::Mod {
 								gnawCorpse(a.enemy, of(a.at), of(a.way));
 							else if (const Corpse* c = corpseOf(a.enemy)) { // the same as the Rifle's (its top: the gun aims only roughly)
 								V at = of(a.at);
-								at.y = c->p.y + c->h * 0.85f;
+								at.y = c->p.y + fmaxf(0.0f, c->low) + c->h * 0.85f;
 								blowTop(a.enemy, at, of(a.way));
 							}
 						}
 						if (const Corpse* c = head ? corpseOf(a.enemy) : nullptr) {
 							V at = of(a.at);
 							if (a.weapon == 1) // (the Shotgun aims only roughly: at its top)
-								at.y = c->p.y + c->h * 0.85f;
+								at.y = c->p.y + fmaxf(0.0f, c->low) + c->h * 0.85f;
 							if (!blowTop(a.enemy, at, of(a.way)))
 								popHead(a.enemy, at, of(a.way)); // (a game that can't take a bite out of a model)
 						}
@@ -4677,9 +5011,7 @@ struct BrutalMario : sms::Mod {
 					i++;
 				}
 			}
-			moveDrops(dt);
-			moveGibs(dt);
-			ageStains(dt);
+			bloodTick(dt);
 			onGoop();
 		});
 		on<SmsEvActorDamage>(SMS_EV_ACTOR_DAMAGE, [this](SmsEvActorDamage& e) {
