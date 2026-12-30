@@ -33,6 +33,7 @@
 
 #include "mario_body.h"
 #include "psycho_face.h"
+#include "bite.h"
 
 bool decodeMp3(const char* path, std::vector<int16_t>& lr, int& rate); // mp3.cpp
 struct Mp3Stream;
@@ -355,12 +356,13 @@ struct BrutalMario : sms::Mod {
 		double shotSince, lastShot; // shot without a pause since (a second of it: it bursts)
 		double bursts; // when it bursts by itself (the setting's seconds after it was killed)
 		bool frozen, resting, grounded; // grounded: on the ground this tick
-		// the Rifle's: its top blown off (actor->set_cut) at this height over its place, unturned; its middle
-		// (its joints', what set_model_turn turns it about) from its place; its neck bleeds till then
+		// the Rifle's: a bite out of it (actor->set_bite), from its place, unturned; its middle (its joints', what
+		// set_model_turn turns it about) from its place; it bleeds from there till `neck`
 		bool topless;
-		float cutUp;
+		bool gnawed; // only the Submachine gun's little holes so far (topless too)
 		V mid;
-		SmsColor inside;
+		std::vector<bite::P3> skin; // places on it as it stood, from its place (none: a game without mesh_points)
+		bite::Bite hole;
 		double neck;
 	};
 	std::vector<Corpse> corpses;
@@ -867,6 +869,53 @@ struct BrutalMario : sms::Mod {
 	}
 
 	// the ground's slant at p (from the heights round it): its way out
+	// Mario quicker on his feet and further in his jumps ("mario_speed", "jump_range", percent): the game's own motion
+	// goes on, and he is moved the rest of the way here, kept out of walls. In the air only after a jump of his
+	// (not a fall off an edge, nor thrown by a hit); his velocity is units a thirtieth of a second
+	bool jumpedOff = false;
+	void mobility(const SmsPlayer& m, float dt)
+	{
+		const bool airborne = (m.status & 0x800) != 0 && !m.in_water;
+		if (!airborne)
+			jumpedOff = false;
+		const bool walks  = m.status == 0x04000440;
+		const bool jumps  = airborne && jumpedOff && !(m.status & 0x20000); // (0x20000: hurt)
+		int percent = walks ? config().get_int(handle(), "mario_speed", 100) : jumps ? config().get_int(handle(), "jump_range", 100) : 100;
+		percent = percent < 90 ? 90 : percent > 130 ? 130 : percent; // (one saved when the settings went further)
+		if (percent == 100 || !player().set_position)
+			return;
+		const float k = (percent - 100) / 100.0f * 30.0f * dt;
+		V go          = v(m.velocity.x * k, 0, m.velocity.z * k);
+		const float l = len(go);
+		if (l < 0.01f || l > 400)
+			return;
+		const int steps = 1 + (int)(l / 20.0f); // little steps, so no wall is passed through
+		go              = mul(go, 1.0f / steps);
+		V p             = of(m.position);
+		const bool keep = SMS_API_HAS(&game(), out_of_walls) && game().out_of_walls;
+		for (int i = 0; i < steps; i++) {
+			V to = add(p, go);
+			bool wall = false;
+			for (int j = 0; j < 2 && keep; j++) { // at his knees and his chest
+				const float up = j ? 120.0f : 60.0f;
+				SmsVec3 at = {to.x, to.y + up, to.z}, out = at;
+				if (game().out_of_walls(&at, 50.0f, &out, nullptr))
+					to.x = out.x, to.z = out.z, wall = true;
+			}
+			SmsGround g = SmsGround();
+			g.size      = sizeof g;
+			const SmsVec3 q = {to.x, to.y, to.z};
+			if (!game().ground || !game().ground(&q, &g) || g.floor > to.y + 60.0f || (!walks && g.roof > to.y && g.roof < to.y + 160.0f))
+				break; // off the stage, or into the ground or a roof
+			if (walks && fabsf(g.floor - to.y) <= 60.0f)
+				to.y = g.floor; // up and down slopes with the ground
+			p = to;
+			if (wall)
+				break;
+		}
+		const SmsVec3 end = {p.x, p.y, p.z};
+		player().set_position(&end);
+	}
 	V groundNormal(V p, float r)
 	{
 		float h0, hx, hz;
@@ -1734,7 +1783,7 @@ struct BrutalMario : sms::Mod {
 
 	// ---------------------------------------------------------- by weapon (FLUDD Weapons' hits)
 
-	// each enemy's last FLUDD Weapons hit: the weapon (2 Rifle, 3 Bazooka, 4 Submachine gun), where and when
+	// each enemy's last FLUDD Weapons hit: the weapon (1 Shotgun, 2 Rifle, 3 Bazooka, 4 Submachine gun), where and when
 	struct ShotNote {
 		SmsObject o;
 		int weapon;
@@ -3365,8 +3414,8 @@ struct BrutalMario : sms::Mod {
 					parts->hide_joint(t.o, t.joints[k].c_str(), 0);
 				if (t.frozen)
 					parts->freeze_anim(t.o, 0);
-				if (setCut())
-					setCut()(t.o, nullptr);
+				if (setBite())
+					setBite()(t.o, nullptr);
 				if (api().actor->set_model_scale)
 					api().actor->set_model_scale(t.o, 1.0f);
 				torn.erase(torn.begin() + i);
@@ -3636,6 +3685,7 @@ struct BrutalMario : sms::Mod {
 		c.spin = frange(-300, 300);
 		c.bursts = core().time() + config().get_int(handle(), "corpse_burst", 1);
 		c.dies = c.bursts + 2.0; // (it bursts before it would dissolve)
+		learnSkin(c);
 		if (Watched* m = watchedOf(o)) // (not taken for one dying unseen)
 			m->burst = true;
 		corpses.push_back(c);
@@ -3644,18 +3694,16 @@ struct BrutalMario : sms::Mod {
 		gibSound();
 		info("an enemy made a corpse");
 	}
-	// set_cut (sms_mod.h of Allebale's game; this mod's SDK is older): after the last it knows
-	struct Cut {
-		SmsVec3 at, normal;
-		float above[3][4], below[3][4];
-		SmsColor inside;
-	};
-	typedef int (*SetCut)(SmsObject, const Cut*);
-	enum { AT_CUT = 264 };
-	SetCut setCut() const
+	// set_bite and mesh_points (sms_mod.h of Allebale's game; this mod's SDK is older): after the last it knows and set_cut
+	typedef int (*SetBite)(SmsObject, const bite::Bite*);
+	typedef int (*MeshPoints)(SmsObject, SmsVec3*, int);
+	template <typename F> F afterLast(int k) const
 	{
-		return api().actor->size >= AT_CUT + sizeof(void*) ? *(const SetCut*)((const char*)api().actor + AT_CUT) : nullptr;
+		const size_t at = sizeof(SmsActorApi) + k * sizeof(void*);
+		return SMS_API_HAS(&api(), actor) && api().actor->size >= at + sizeof(void*) ? *(const F*)((const char*)api().actor + at) : nullptr;
 	}
+	SetBite setBite() const { return afterLast<SetBite>(1); }
+	MeshPoints meshPoints() const { return afterLast<MeshPoints>(3); } // (2 is joint_box)
 	// as set_model_turn turns it: about x, then z, then y (degrees)
 	static V turned(V p, float tx, float ty, float tz)
 	{
@@ -3667,63 +3715,132 @@ struct BrutalMario : sms::Mod {
 		c = cosf(ty * k), s = sinf(ty * k);
 		return v(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
 	}
-	// where a topless corpse is cut, and its way out, as it lies now
-	void neckOf(const Corpse& c, V& at, V& out) const
+	// a place on a corpse as it stood (from its place), as it lies now
+	V lying(const Corpse& c, V q) const { return add(add(c.p, c.mid), turned(sub(q, c.mid), c.tx, c.yaw, c.tz)); }
+	// and back: a way, or a place, on it as it lies, as it stood (a place from its place)
+	static V unturned(const Corpse& c, V d)
 	{
-		out = turned(v(0, 1, 0), c.tx, c.yaw, c.tz);
-		at  = add(add(c.p, c.mid), mul(out, c.cutUp - c.mid.y));
+		return v(dot(d, turned(v(1, 0, 0), c.tx, c.yaw, c.tz)), dot(d, turned(v(0, 1, 0), c.tx, c.yaw, c.tz)), dot(d, turned(v(0, 0, 1), c.tx, c.yaw, c.tz)));
 	}
-	// everything over the cut drawn as nothing (all of it at one point), the rest as it is
-	void showTopless(const Corpse& c)
+	V standing(const Corpse& c, V at) const { return add(c.mid, unturned(c, sub(sub(at, c.p), c.mid))); }
+	// a new corpse's skin and middle, before it turns
+	void learnSkin(Corpse& c)
 	{
-		V at, out;
-		neckOf(c, at, out);
-		Cut k = Cut();
-		k.at = to3(at), k.normal = to3(out), k.inside = c.inside;
-		k.above[0][3] = at.x, k.above[1][3] = at.y, k.above[2][3] = at.z;
-		k.below[0][0] = k.below[1][1] = k.below[2][2] = 1;
-		setCut()(c.o, &k);
-	}
-	// the Rifle: the top of a corpse explodes, the rest stays (and rolls, and bursts, as any corpse)
-	bool blowTop(SmsObject o, V way)
-	{
-		Corpse* c = corpseOf(o);
-		if (!c || !setCut())
-			return false;
-		if (c->topless)
-			return true; // (gone already: the shot only throws it on)
-		c->mid = v(0, c->h * 0.5f, 0);
-		if (parts && parts->joint_count && parts->joint_name && parts->joint) { // its joints' middle
-			V sum = v(0, 0, 0);
-			int got = 0;
-			const int n = parts->joint_count(o);
-			for (int i = 0; i < n; i++) {
-				float m[3][4];
-				const char* name = parts->joint_name(o, i);
-				if (name && parts->joint(o, name, m))
-					sum = add(sum, v(m[0][3], m[1][3], m[2][3])), got++;
-			}
-			if (got)
-				c->mid = sub(mul(sum, 1.0f / got), c->p);
+		c.mid = v(0, c.h * 0.5f, 0);
+		if (!setBite() || !meshPoints() || !parts || !parts->joint_count)
+			return;
+		V sum     = v(0, 0, 0);
+		const int n = parts->joint_count(c.o);
+		int got   = 0;
+		for (int i = 0; i < n; i++) {
+			float m[3][4];
+			const char* name = parts->joint_name ? parts->joint_name(c.o, i) : nullptr;
+			if (name && parts->joint && parts->joint(c.o, name, m)) // its joints' middle
+				sum = add(sum, v(m[0][3], m[1][3], m[2][3])), got++;
 		}
-		c->cutUp = fmaxf(c->h * 0.58f, c->mid.y + c->h * 0.08f); // (never under its middle: the most of it stays)
-		const PaletteScope pal(*this, o);
-		c->inside  = ((SmsColor)bloodNow[0] << 24) | ((SmsColor)bloodNow[1] << 16) | ((SmsColor)bloodNow[2] << 8) | 255u;
-		c->topless = true, c->neck = core().time() + 2.5;
-		showTopless(*c);
-		V at, out;
-		neckOf(*c, at, out);
-		for (size_t i = 0; i < holes.size();) { // the bullet holes on it gone with it
+		if (got)
+			c.mid = sub(mul(sum, 1.0f / got), c.p);
+		static SmsVec3 at3[4000];
+		const int places = meshPoints()(c.o, at3, 4000);
+		c.skin.resize(places > 0 ? places : 0);
+		for (int i = 0; i < places; i++)
+			c.skin[i] = {at3[i].x - c.p.x, at3[i].y - c.p.y, at3[i].z - c.p.z};
+	}
+	uint32_t bloodInside() const { return ((uint32_t)bloodNow[0] << 24) | ((uint32_t)bloodNow[1] << 16) | ((uint32_t)bloodNow[2] << 8) | 255u; }
+	// the bullet holes in a corpse's bite gone with it
+	void dropBitten(const Corpse& c)
+	{
+		for (size_t i = 0; i < holes.size();) {
 			V hp, ho;
-			if (holes[i].o == o && holePlace(holes[i], hp, ho) && dot(sub(hp, at), out) > 0)
+			bool in = false;
+			if (holes[i].o == c.o && holePlace(holes[i], hp, ho)) {
+				const V q = standing(c, hp);
+				for (int b = 0; b < 4 && !in; b++)
+					in = c.hole.radius[b] > 0 && len(sub(q, v(c.hole.at[b].x, c.hole.at[b].y, c.hole.at[b].z))) < c.hole.radius[b] + 8;
+			}
+			if (in)
 				holes.erase(holes.begin() + i);
 			else
 				i++;
 		}
+	}
+	bool smallHoles() const { return config().get_int(handle(), "smg_holes", 0) == 1; }
+	// the Submachine gun: each bullet tears a little hole of flesh in a corpse (up to four, then they grow)
+	void gnawCorpse(SmsObject o, V hitAt, V way)
+	{
+		Corpse* c = corpseOf(o);
+		if (!c || c->skin.empty() || !setBite() || !config().get_int(handle(), "gore_by_weapon", 1))
+			return;
+		const PaletteScope pal(*this, o);
+		const V w = norm(unturned(*c, v(way.x, 0, way.z)));
+		if (!c->topless) {
+			const V q = standing(*c, hitAt);
+			if (!bite::make(&c->skin[0], (int)c->skin.size(), {q.x, q.y, q.z}, {w.x, w.y, w.z}, {0, 0, 0}, bloodInside(), c->hole, true))
+				return;
+			c->topless = c->gnawed = true, c->neck = core().time() + 1.5;
+		}
+		const int k = bite::gnaw(c->hole, {w.x, w.y, w.z}, frange(-0.75f, 0.75f), frange(-0.45f, 0.65f), frange(0.8f, 1.2f));
+		showTopless(*c);
+		dropBitten(*c);
+		const V from = v(c->hole.at[k].x, c->hole.at[k].y, c->hole.at[k].z);
+		const V out  = turned(norm(sub(from, v(c->hole.body.x, c->hole.body.y, c->hole.body.z))), c->tx, c->yaw, c->tz);
+		spurt(lying(*c, from), add(out, v(0, 0.3f, 0)), 0.5f, (int)(8 * amount()) + 2, 700, 6);
+	}
+	// the middle of a topless corpse's bite, and its way out, as it lies now
+	void neckOf(const Corpse& c, V& at, V& out) const
+	{
+		if (c.gnawed) { // (the first bullet's)
+			const V from = v(c.hole.at[0].x, c.hole.at[0].y, c.hole.at[0].z);
+			out = turned(norm(sub(from, v(c.hole.body.x, c.hole.body.y, c.hole.body.z))), c.tx, c.yaw, c.tz), at = lying(c, from);
+			return;
+		}
+		out = turned(v(0, 1, 0), c.tx, c.yaw, c.tz);
+		at  = lying(c, v(c.hole.at[1].x, c.hole.at[1].y, c.hole.at[1].z));
+	}
+	// its bite turned with it
+	void showTopless(const Corpse& c)
+	{
+		bite::Bite b = c.hole;
+		const V o = lying(c, v(0, 0, 0)), x = turned(v(1, 0, 0), c.tx, c.yaw, c.tz), y = turned(v(0, 1, 0), c.tx, c.yaw, c.tz),
+		        z = turned(v(0, 0, 1), c.tx, c.yaw, c.tz);
+		const float f[3][4] = {{x.x, y.x, z.x, o.x}, {x.y, y.y, z.y, o.y}, {x.z, y.z, z.z, o.z}};
+		memcpy(b.frame, f, sizeof f);
+		setBite()(c.o, &b);
+	}
+	// the Rifle: a bite torn out of a corpse where the shot went in (its top off when that was its head), the rest stays
+	// (and rolls, and bursts, as any corpse)
+	bool blowTop(SmsObject o, V hitAt, V way)
+	{
+		Corpse* c = corpseOf(o);
+		if (!c || c->skin.empty() || !setBite())
+			return false;
+		if (c->topless && !c->gnawed)
+			return true; // (gone already: the shot only throws it on)
+		const PaletteScope pal(*this, o);
+		const V w = norm(v(way.x, 0, way.z)), q = standing(*c, hitAt);
+		V wq = unturned(*c, w);
+		wq   = fabsf(wq.y) > 0.98f ? v(0, 0, 1) : norm(v(wq.x, 0, wq.z));
+		const bite::Bite before = c->hole;
+		const bool gnawed       = c->gnawed;
+		if (!bite::make(&c->skin[0], (int)c->skin.size(), {q.x, q.y, q.z}, {wq.x, 0, wq.z}, {0, 0, 0}, bloodInside(), c->hole))
+			return false;
+		const int places = (int)c->skin.size();
+		for (int i = 0, k = 0; gnawed && i < 4; i++) // (the Submachine gun's holes stay, where there is room)
+			if (before.radius[i] > 0) {
+				while (k < 4 && c->hole.radius[k] > 0)
+					k++;
+				if (k < 4)
+					c->hole.at[k] = before.at[i], c->hole.radius[k] = before.radius[i];
+			}
+		c->topless = true, c->gnawed = false, c->neck = core().time() + 2.5;
+		showTopless(*c);
+		V at, out;
+		neckOf(*c, at, out);
+		dropBitten(*c);
 		roll();
 		gibSound();
 		const float k = amount();
-		const V w = norm(v(way.x, 0, way.z)), top = add(at, mul(out, c->h * 0.2f));
+		const V top = add(at, mul(out, c->hole.reach.y * 0.3f));
 		spurt(top, add(w, v(0, 0.6f, 0)), 0.8f, (int)(45 * k) + 6, 1500, 8);
 		spurt(at, out, 0.4f, (int)(20 * k) + 4, 1000, 8);
 		mistCloud(top, fmaxf(120.0f, c->r * 1.5f), 5);
@@ -3734,7 +3851,7 @@ struct BrutalMario : sms::Mod {
 			gib(add(top, mul(randDir(), c->r * 0.3f)), mul(d, frange(500, 1000)), frange(5, 9) * fminf(3.0f, fmaxf(0.8f, c->r / 60.0f)), kBits[i]);
 		}
 		wallSplats(top, 300, 45, 4);
-		info("a Rifle shot: its top blown off, the rest left (cut %.0f of %.0f up, its middle %.0f)", c->cutUp, c->h, c->mid.y);
+		info("a shot: a bite out of it (%d places, the lump hit %.0f by %.0f, %.0f up)", places, c->hole.reach.x * 2, c->hole.reach.y * 2, c->hole.body.y);
 		return true;
 	}
 	void pushCorpse(SmsObject o, V way, float k)
@@ -3837,7 +3954,7 @@ struct BrutalMario : sms::Mod {
 		}
 		c.tx = c.tz = c.yaw = 0; // (unturned below)
 		if (c.topless && defeat) // (out of sight now)
-			setCut()(c.o, nullptr);
+			setBite()(c.o, nullptr);
 		else if (c.topless) // (torn apart by a rocket: without its top still, till that is over, tearTick)
 			showTopless(c);
 		api().actor->set_model_turn(c.o, 0, 0, 0);
@@ -4262,7 +4379,9 @@ struct BrutalMario : sms::Mod {
 		optionBool("gib_colors", "Gibs in the enemy's own colours", true);
 		optionBool("blood_colors", "Blood in the enemy's own colour (Off red)", true);
 		optionBool("gibs_as_blood", "Gibs the same colour as the enemy's blood", true);
-		optionBool("gore_by_weapon", "Gore by weapon (Rifle blows tops off, Bazooka mist, Submachine gun shreds)", true);
+		optionBool("gore_by_weapon", "Gore by weapon (Rifle and Shotgun blow tops off, Bazooka mist, SMG shreds)", true);
+		static const char* const kSmgHoles[] = {"Same as the Rifle", "Small, one a bullet"};
+		optionChoice("smg_holes", "Holes the Submachine gun tears in enemies", std::vector<const char*>(kSmgHoles, kSmgHoles + 2), 0);
 		optionBool("gib_sounds", "Squelches when gibs land and bounce", true);
 		optionBool("share_gore", "Enemies bursting together share the blood and gib limit (all leave some)", true);
 		optionChoice("draw_distance", "Blood and gore draw distance", std::vector<const char*>(kDraw, kDraw + 5), 1);
@@ -4304,6 +4423,8 @@ struct BrutalMario : sms::Mod {
 		optionBool("enemy_speed_half", "Faster enemies look for walls every other frame (less work, Off every frame)", true);
 		const char* const kAlert[] = {"Normal", "2 times as far and quick", "3 times as far and quick", "5 times as far and quick"};
 		optionChoice("enemy_alert", "Enemies spot Mario further away and sooner", std::vector<const char*>(kAlert, kAlert + 4), 3);
+		optionNumber("mario_speed", "Mario walking speed (percent)", 100, 90, 130, 1);
+		optionNumber("jump_range", "Mario jumping range, how far his jumps go (percent)", 100, 90, 130, 1);
 		optionBool("fall_damage", "Realistic fall damage (a fall of about 6 metres hurts, 13 or more kills)", false);
 		if (core().event_id) {
 			gunsEvent = core().event_id("brutal-mario.guns");
@@ -4358,7 +4479,11 @@ struct BrutalMario : sms::Mod {
 						bulletHole(a.enemy, of(a.at), of(a.way));
 						pushCorpse(a.enemy, of(a.way), 1.0f);
 						if (a.weapon == 4) // the Submachine gun: a piece torn off each hit
+							{
 							shred(a.enemy, of(a.at), of(a.way));
+							if (smallHoles())
+								gnawCorpse(a.enemy, of(a.at), of(a.way));
+						}
 						corpseShot(a.enemy);
 					}
 				});
@@ -4415,10 +4540,27 @@ struct BrutalMario : sms::Mod {
 				on(shotCorpse, [this](SmsEvent& e) {
 					if (e.data && e.size >= sizeof(ShotAt)) {
 						const ShotAt& a = *(const ShotAt*)e.data;
-						const bool head = a.weapon == 2 && config().get_int(handle(), "gore_by_weapon", 1); // the Rifle's: its top blown off
+						const bool head = (a.weapon == 2 || a.weapon == 1) && config().get_int(handle(), "gore_by_weapon", 1); // the Rifle's and Shotgun's: its top blown off
+						const bool was = corpseOf(a.enemy) != nullptr;
 						makeCorpse(a.enemy, of(a.way));
-						if (head && corpseOf(a.enemy) && !blowTop(a.enemy, of(a.way)))
-							popHead(a.enemy, of(a.at), of(a.way)); // (a game that can't cut a model)
+						// the Submachine gun's (a punch's come as its too, but no shot of it reached the enemy just now)
+						const ShotNote* note = a.weapon == 4 && !was ? lastShot(a.enemy, 0.05) : nullptr;
+						if (note && note->weapon == 4 && config().get_int(handle(), "gore_by_weapon", 1)) {
+							if (smallHoles())
+								gnawCorpse(a.enemy, of(a.at), of(a.way));
+							else if (const Corpse* c = corpseOf(a.enemy)) { // the same as the Rifle's (its top: the gun aims only roughly)
+								V at = of(a.at);
+								at.y = c->p.y + c->h * 0.85f;
+								blowTop(a.enemy, at, of(a.way));
+							}
+						}
+						if (const Corpse* c = head ? corpseOf(a.enemy) : nullptr) {
+							V at = of(a.at);
+							if (a.weapon == 1) // (the Shotgun aims only roughly: at its top)
+								at.y = c->p.y + c->h * 0.85f;
+							if (!blowTop(a.enemy, at, of(a.way)))
+								popHead(a.enemy, at, of(a.way)); // (a game that can't take a bite out of a model)
+						}
 					}
 				});
 		}
@@ -4524,6 +4666,8 @@ struct BrutalMario : sms::Mod {
 				if (marioHere)
 					pukeTick(dt);
 				clumpsTick(m, marioHere, dt);
+				if (marioHere)
+					mobility(m, dt);
 				for (size_t i = 0; i < spots.size();) {
 					spots[i].age += dt;
 					if (spots[i].age > stainLife()) {
@@ -4589,6 +4733,7 @@ struct BrutalMario : sms::Mod {
 			marioHidden = true;
 		});
 		on(SMS_EV_HIDE_PLAYER_MODEL, [this](SmsEvent&) { return marioHidden ? SMS_CANCEL : SMS_CONTINUE; });
+		on<SmsEvPlayerJump>(SMS_EV_PLAYER_JUMP, [this](SmsEvPlayerJump&) { jumpedOff = true; });
 		// realistic falls: the game's units are about a centimetre (Mario 160 high), so a fall from 6 metres
 		// (600) hurts, more the further, and from 13 metres (1300) he is gone; blood where he lands
 		on<SmsEvPlayerLand>(SMS_EV_PLAYER_LAND, [this](SmsEvPlayerLand& e) {

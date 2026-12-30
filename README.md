@@ -46,7 +46,7 @@ A release is made by the workflow when `mod/mod.ini`'s version has none yet.
 - Enemies bursting together share the blood and gib limit: On (each leaves some, not only the last few); Off, each throws all of its own and the newest push out the oldest
 - Gibs stick to walls and ceilings (a moment, then slide down leaving a smear, or drop): On
 - Gibs in the enemy's own colours (its model's main colours, actor->colors; bones and eyes white): On
-- Gore by weapon: the Rifle blows an enemy's top off (the rest rolls away, spurting, and bursts after the corpses' seconds), the Bazooka leaves a red mist and many small bits with a few chunks, the Submachine gun tears a piece off each hit: On
+- Gore by weapon: the Rifle tears a ragged hole out of an enemy where it hits, torn flesh in it, and a hit on its head takes the top off (needs a game with actor->set_bite; the rest rolls away, spurting, and bursts after the corpses' seconds), the Bazooka leaves a red mist and many small bits with a few chunks, the Submachine gun tears a piece off each hit: On
 - Squelches when gibs land, bounce and stick (mod/sounds/squelch1-9.raw, 16-bit mono at 32000: from the two vidIQ library squelches Allebale chose, a mud squelch at three pitches and six squelches cut from a slime one): On
 - Blood in the enemy's own colour (its model's most colourful main colour, a little darker; Off red): On
 - Each kind of enemy's own Move faster setting (Strollin' Stus, Flying Stus, Swoopin' Stus, Pokeys, Bloopers, Spiders, Cataquacks, Electrokoopas, Klambers, Pondskaters, Boos, Bob-ombs, Piranha Plants, Other enemies; by actor->class_name): As all enemies, or its own. Only enemies on the ground are pushed; in the air or on walls only their animations go faster

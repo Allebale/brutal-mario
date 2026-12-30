@@ -22,9 +22,10 @@ Mod API: 1.8
 - Enemies can respawn, and more spawn points can spread enemies evenly over a stage.
 - More enemies works for those coming out of goo and Sprouts too.
 - Realistic fall damage.
+- Mario walking speed and jumping range settings (90 to 130 percent).
 - Mario can have a psychotic face: staring bloodshot eyes and a wide grin (needs a game with api->parts, such as Allebale's builds).
 
 Unzip into the game's `mods` folder. Works with Super Mario Sunshine and Super Mario Eclipse.
 - Faster: gibs are models made once, blood drops and corpses check the ground and walls less often, faster enemies are moved every other tick, and what is behind the camera is not drawn.
 - A setting for how much blood splashes on walls round each kill, and no corpses at all when their time is 0.
-- Gibs stick to walls and ceilings, take the enemy's own colours, and the gore depends on the weapon (the Rifle blows tops off, Bazooka mist, Submachine gun shreds).
+- Gibs stick to walls and ceilings, take the enemy's own colours, and the gore depends on the weapon (the Rifle and Shotgun blow tops off, Bazooka mist, Submachine gun shreds).
