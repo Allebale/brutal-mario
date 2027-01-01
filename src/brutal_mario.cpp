@@ -12,6 +12,7 @@
 // moved each tick. All cleared when a stage loads.
 
 #include <sms_mod.hpp>
+#include "throws.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -4705,6 +4706,8 @@ struct BrutalMario : sms::Mod {
 
 	// ---------------------------------------------------------- the mod
 
+	Throws throws;   // "throw_rest" (throws.h)
+	Bounces bounces; // "bounce_rest"
 	int load() override
 	{
 		if (!drawable()) {
@@ -4784,6 +4787,9 @@ struct BrutalMario : sms::Mod {
 		optionNumber("mario_speed", "Mario walking speed (percent)", 100, 90, 130, 1);
 		optionNumber("jump_range", "Mario jumping range, how far his jumps go (percent)", 100, 90, 130, 1);
 		optionBool("fall_damage", "Realistic fall damage (a fall of about 6 metres hurts, 13 or more kills)", false);
+		static const char* const kRest[] = {"Off", "1 second", "2 seconds", "3 seconds", "4 seconds", "5 seconds", "6 seconds", "7 seconds", "8 seconds", "9 seconds", "10 seconds"};
+		optionChoice("throw_rest", "Once thrown up in the air, no enemy can throw Mario again for", std::vector<const char*>(kRest, kRest + 11), 5);
+		optionChoice("bounce_rest", "Once he bounced on an enemy, Mario can not bounce on one again for", std::vector<const char*>(kRest, kRest + 11), 5);
 		if (core().event_id) {
 			gunsEvent = core().event_id("brutal-mario.guns");
 			hereEvent = core().event_id("brutal-mario.here");
@@ -4984,8 +4990,23 @@ struct BrutalMario : sms::Mod {
 		on<SmsEvStage>(SMS_EV_STAGE_LOADED, [this](SmsEvStage&) {
 			clear();
 			doublingIn = 45;
+			throws.clear();
+			bounces.clear();
+		});
+		throws.api = bounces.api = &api();
+		on<SmsEvHit>(SMS_EV_OBJECT_HIT, [this](SmsEvHit& e) { bounces.hit(e); });
+		on(SMS_EV_SOUND, [this](SmsEvent&) { bounces.back(); });
+		on<SmsEvHit>(SMS_EV_PLAYER_HIT, [this](SmsEvHit& e) { return throws.hit(e) ? SMS_CANCEL : SMS_CONTINUE; });
+		on<SmsEvPlayerStatus>(SMS_EV_PLAYER_STATUS, [this](SmsEvPlayerStatus& e) { return throws.status(e) || bounces.status(e) ? SMS_CANCEL : SMS_CONTINUE; });
+		on<SmsEvObjectMove>(SMS_EV_OBJECT_MOVE, [this](SmsEvObjectMove& e) {
+			if (e.after && throws.by)
+				throws.moved(e.object);
 		});
 		on<SmsEvTick>(SMS_EV_TICK, [this](SmsEvTick& t) {
+			throws.rest = (float)config().get_int(handle(), "throw_rest", 5);
+			throws.tick();
+			bounces.rest = (float)config().get_int(handle(), "bounce_rest", 5);
+			bounces.tick();
 			tick++;
 			jointFrame++;
 			const float dt = t.dt > 0 && t.dt < 0.1f ? t.dt : 1.0f / 30;

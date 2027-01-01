@@ -1,5 +1,10 @@
 Mod API: 1.8
 
+## Brutal Mario 1.4.0
+
+- **No more being thrown from enemy to enemy** (a setting, on, 5 seconds at first): once an enemy has sent Mario up in the air, none can again till he has landed and the seconds have passed. Choose 1 to 10 seconds, or Off. Enemies still hurt him, and a boss's throws are as before.
+- **No more bouncing from enemy to enemy** (a setting, on, 5 seconds at first): once Mario has bounced on an enemy, he stomps the next ones without bouncing, till he has landed and the seconds have passed. Choose 1 to 10 seconds, or Off. Bosses, and enemies one stomp does not defeat, still bounce him.
+
 ## Brutal Mario 1.3.1
 
 - Its MP3s keep still while a level's mod plays music of its own (Hell's Reckoning 0.3.0), and go on after.
