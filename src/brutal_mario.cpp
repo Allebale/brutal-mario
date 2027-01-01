@@ -29,11 +29,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <map>
 #include <vector>
 
 #include "mario_body.h"
 #include "psycho_face.h"
 #include "bite.h"
+#include "enemy_guns.h"
 
 bool decodeMp3(const char* path, std::vector<int16_t>& lr, int& rate); // mp3.cpp
 struct Mp3Stream;
@@ -180,6 +182,7 @@ struct BrutalMario : sms::Mod {
 	std::vector<int16_t> current; // the one playing (kept: played again, it only takes a new volume)
 	int currentRate = 0, musicVolume = -1;
 
+	double quietTill = 0; // another mod's music plays till then
 	bool canPlayMusic() const
 	{
 		return api().audio && api().audio->size >= offsetof(SmsAudioApi, play_music) + sizeof(void*) && api().audio->play_music;
@@ -243,6 +246,10 @@ struct BrutalMario : sms::Mod {
 	}
 	void musicTick(float dt)
 	{
+		if (core().time() < quietTill) { // a level's own music plays ("brutal-mario.quiet"): none over it, one of these after
+			playing = -1;
+			return;
+		}
 		const bool on = config().get_int(handle(), "music", 1) && canPlayMusic();
 		if (!on) {
 			if (playing >= 0)
@@ -523,8 +530,8 @@ struct BrutalMario : sms::Mod {
 
 	bool drawable() const
 	{
-		return SMS_API_HAS(&api(), models) && api().models->draw_triangles && api().models->draw_textured &&
-		       api().models->texture_create;
+		return SMS_API_HAS(&api(), models) && SMS_API_HAS(api().models, draw_triangles) && SMS_API_HAS(api().models, draw_textured) &&
+		       SMS_API_HAS(api().models, texture_create);
 	}
 	float amount() const
 	{
@@ -3048,6 +3055,7 @@ struct BrutalMario : sms::Mod {
 			viewEye = of(e.eye), viewKnown = true;
 			psychoEyes(0, true);
 		}
+		drawEnemyGuns(e);
 		if (!drawable() || (stains.empty() && drops.empty() && gibs.empty() && spots.empty() && holes.empty() && ghosts.empty() && clumps.empty() && soaked <= 0))
 			return;
 		const V right = v(e.view_mtx[0][0], e.view_mtx[0][1], e.view_mtx[0][2]);
@@ -3618,6 +3626,7 @@ struct BrutalMario : sms::Mod {
 	void gibWatched(Watched& w, bool hide = false)
 	{
 		w.burst = true;
+		guns.died((uintptr_t)w.o, ev(w.vel));
 		info("an enemy burst (%s)", w.hitWall > 0 && core().time() - w.hitWall < 3.0 ? "against a wall"
 		                             : hide ? "shot by FLUDD Weapons" : "dead without the game's defeat event");
 		const bool wall = w.hitWall > 0 && core().time() - w.hitWall < 3.0;
@@ -3703,6 +3712,7 @@ struct BrutalMario : sms::Mod {
 		static SmsObject found[256];
 		SmsVec3 c = to3(marioAt);
 		const int n = std::min(256, api().actor->near(&c, 5000.0f, 0, found, 256));
+		bossesNow.clear();
 		// more alert: each kind's search parameters (once a second; a stage's own ones are new)
 		const bool alertNow = ++alertTick % 60 == 1 &&
 		                      api().actor->size >= offsetof(SmsActorApi, set_alertness) + sizeof(void*) && api().actor->set_alertness;
@@ -3712,6 +3722,8 @@ struct BrutalMario : sms::Mod {
 		if (alertPick != alertWas || speedPick != speedWas)
 			alertWas = alertPick, speedWas = speedPick, alertTick = 0; // (changed: at once)
 		for (int i = 0; i < n; i++) {
+			if (game().object_type(found[i]) & SMS_ACTOR_BOSS)
+				bossesNow.push_back(found[i]);
 			if (!(game().object_type(found[i]) & SMS_ACTOR_ENEMY))
 				continue;
 			if (alertNow && (alertBy != 1.0f || alertPick == 0))
@@ -3824,6 +3836,7 @@ struct BrutalMario : sms::Mod {
 		}
 	}
 
+#include "arm_enemies.inc"
 	// ---------------------------------------------------------- bullet holes
 
 	// a joint's frame's inverse applied (its 3x3 part may scale: a general inverse)
@@ -3955,6 +3968,7 @@ struct BrutalMario : sms::Mod {
 		c.bursts = core().time() + config().get_int(handle(), "corpse_burst", 1);
 		c.dies = c.bursts + 2.0; // (it bursts before it would dissolve)
 		learnSkin(c);
+		guns.died((uintptr_t)o, ev(c.vel));
 		if (Watched* m = watchedOf(o)) // (not taken for one dying unseen)
 			m->burst = true;
 		corpses.push_back(c);
@@ -4685,6 +4699,7 @@ struct BrutalMario : sms::Mod {
 		holes.clear(), corpses.clear(), ghosts.clear(); // (the stage's characters new: alive again)
 		aliveWas.clear(), appearedAt.clear(), aliveKnown = false, homes.clear();
 		notes.clear(), headless.clear(), mists.clear();
+		guns.clear(), armed.clear(), bossesNow.clear(), shotAt = -100;
 		marioHidden = false;
 	}
 
@@ -4740,6 +4755,15 @@ struct BrutalMario : sms::Mod {
 		const char* const kFaster[] = {"Off", "25 percent", "50 percent", "100 percent", "150 percent", "200 percent", "300 percent"};
 		const char* const kRespawn[] = {"Off", "After 10 seconds", "After 30 seconds", "After 1 minute", "After 2 minutes", "After 5 minutes"};
 		optionChoice("respawn", "Enemies respawn where they started", std::vector<const char*>(kRespawn, kRespawn + 6), 5);
+		const char* const kGunsOn[] = {"Off", "On", "On, bosses too"};
+		optionChoice("enemy_guns", "Enemies use FLUDD Weapons", std::vector<const char*>(kGunsOn, kGunsOn + 3), 2);
+		const char* const kGunsWhich[] = {"All of them", "Submachine guns", "Shotguns", "Rifles", "Bazookas", "Chainsaws"};
+		optionChoice("enemy_gun_which", "Enemies' weapons, which", std::vector<const char*>(kGunsWhich, kGunsWhich + 6), 0);
+		const char* const kGunsHurt[] = {"Low (1 each)", "Normal (1, Rifle and Bazooka 2)", "High (twice Normal)"};
+		optionChoice("enemy_gun_damage", "Enemies' weapons, health they take", std::vector<const char*>(kGunsHurt, kGunsHurt + 3), 1);
+		optionNumber("enemy_gun_often", "Enemies' weapons, how often they shoot (percent)", 100, 25, 300, 25);
+		optionNumber("enemy_gun_most", "Enemies' weapons, the most that shoot at once", 4, 1, 16, 1);
+		optionNumber("enemy_gun_size", "Enemies' weapons, size (percent)", 100, 50, 200, 10);
 		const char* const kPoints[] = {"Off", "A few", "Some", "Many"};
 		optionChoice("spawn_points", "More spawn points, enemies spread evenly over the stage", std::vector<const char*>(kPoints, kPoints + 4), 3);
 		optionNumber("corpse_burst", "Rolling corpses burst after this many seconds (0 no corpses, they burst)", 1, 0, 5, 1);
@@ -4803,12 +4827,39 @@ struct BrutalMario : sms::Mod {
 				SmsVec3 at, way;
 				int weapon;
 			};
+			// Another mod's own creature hit, or torn apart (Hell's Reckoning): its blood, and its gibs
+			struct Burst {
+				uint32_t size;
+				SmsVec3 at, way;
+				float radius, height, amount;
+				int gibs, taken; // out: done here
+				uint8_t r, g, b, a;
+			};
+			const uint32_t quiet = core().event_id("brutal-mario.quiet");
+			if (quiet)
+				on(quiet, [this](SmsEvent&) { quietTill = core().time() + 0.6; });
+			const uint32_t othersBurst = core().event_id("brutal-mario.burst");
+			if (othersBurst)
+				on(othersBurst, [this](SmsEvent& e) {
+					if (!e.data || e.size < sizeof(Burst))
+						return;
+					Burst& b = *(Burst*)e.data;
+					b.taken  = 1;
+					if (b.gibs)
+						burst(of(b.at), b.radius, b.height, false);
+					else {
+						roll();
+						const V way = add(of(b.way), v(0, 0.4f, 0));
+						spurt(add(of(b.at), v(0, b.height * 0.2f, 0)), len(way) > 0.01f ? way : v(0, 1, 0), 0.55f, (int)(16 * b.amount * amount()), 620, 6);
+					}
+				});
 			const uint32_t shotHit = core().event_id("fludd-weapons.hit");
 			if (shotHit)
 				on(shotHit, [this](SmsEvent& e) {
 					if (e.data && e.size >= sizeof(ShotAt)) {
 						const ShotAt& a = *(const ShotAt*)e.data;
 						noteShot(a.enemy, a.weapon, of(a.at), of(a.way));
+						guns.flinch((uintptr_t)a.enemy);
 						hurt(a.enemy);
 						bulletHole(a.enemy, of(a.at), of(a.way));
 						pushCorpse(a.enemy, of(a.way), 1.0f);
@@ -4913,7 +4964,7 @@ struct BrutalMario : sms::Mod {
 				if (api().size < off + sizeof(void*))
 					break;
 				const SmsPartsApi* t = *(const SmsPartsApi* const*)((const char*)&api() + off);
-				if (t && t->magic == SMS_PARTS_MAGIC)
+				if (t && t->magic == SMS_PARTS_MAGIC && SMS_API_HAS(t, hide)) // (the first test games' had no player_part)
 					parts = t;
 			}
 		}
@@ -4995,6 +5046,7 @@ struct BrutalMario : sms::Mod {
 						spots.clear();
 				}
 				bloodWalk(m, marioHere, dt);
+				armEnemies(dt, m);
 				if (marioHere && !m.in_water)
 					drip(dt);
 				if (marioHere)
@@ -5023,6 +5075,7 @@ struct BrutalMario : sms::Mod {
 			if (!(e.actor_type & SMS_ACTOR_ENEMY))
 				return;
 			Watched* w = watchedOf(e.object);
+			guns.died((uintptr_t)e.object, w ? ev(w->vel) : eguns::v(0, 0, 0));
 			if (w && w->burst)
 				return; // burst already
 			if (!w) { // (watched as burst, so its death is not burst again)

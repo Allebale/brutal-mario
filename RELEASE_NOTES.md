@@ -1,5 +1,20 @@
 Mod API: 1.8
 
+## Brutal Mario 1.3.1
+
+- Its MP3s keep still while a level's mod plays music of its own (Hell's Reckoning 0.3.0), and go on after.
+- Fixed a crash on two early test games from November.
+
+## Brutal Mario 1.3.0
+
+- **Enemies use FLUDD Weapons** (a setting, on; it can be turned off, or kept to the small enemies): they hold a Submachine gun, Shotgun, Rifle, Bazooka or Chainsaw in two arms of their own colour, aim at Mario and shoot. Bullets and rockets can be dodged, the Rifle shows a red dot before it fires, and the weapon falls when its enemy dies. Works without FLUDD Weapons too.
+- Settings for which weapons, how much health they take, how often they shoot, how many shoot at once and their size.
+- Five bosses hold one too: Petey Piranha, Gooper Blooper, King Boo, the Chain Chomp and the giant Strollin' Stu. Bullet Bills, rolling enemies and the other bosses do not.
+
+## Brutal Mario 1.2.0
+
+- **Blood and gibs for other mods' enemies:** a mod with enemies of its own can ask for them to bleed and burst. Hell's Reckoning uses it.
+
 ## Brutal Mario 1.1.0
 
 - **Holes torn in enemies:** the Rifle, Shotgun and Submachine gun tear ragged holes in them, and what is left rolls away as a body and then bursts.
